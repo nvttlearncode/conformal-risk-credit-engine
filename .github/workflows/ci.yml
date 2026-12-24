@@ -3,6 +3,17 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  languages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Python is primary and generated HTML is excluded
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" --network none \
+            -v "$PWD:/work:ro" -w /work \
+            ghcr.io/github-linguist/linguist@sha256:0cf12f43244b755c3c6cf19ee41db47afe2417649a7e92b4bfe5025e6fe7cd24 \
+            github-linguist --json | tee /tmp/languages.json
+          jq -e 'has("Python") and (has("HTML") | not) and (to_entries | max_by(.value.size).key == "Python")' /tmp/languages.json
   research:
     runs-on: ubuntu-latest
     timeout-minutes: 20
