@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Credit portfolio • Risk & fairness audit</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;background:#f3f5f8;color:#142e41;font:15px system-ui}
+main{max-width:1280px;margin:auto;padding:3vw}h1{font-size:clamp(29px,4vw,48px);letter-spacing:-.045em;margin:8px 0}
+h2{font-size:19px;margin:4px 0 12px}small{color:#087565;font-weight:700;letter-spacing:.12em}
+p{color:#506474;line-height:1.6}section{background:white;padding:20px;border:1px solid #dce3ea;border-radius:14px;min-width:0}
+.grid{display:grid;grid-template-columns:1.6fr 1fr;gap:18px;margin:24px 0}
+label{display:inline-block;margin:5px 8px 0 0}select,input,button{font:inherit;padding:7px 10px;border-radius:6px;border:1px solid #afbfc9;background:white;color:inherit}
+button{cursor:pointer;color:white;background:#07665f}dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:15px}
+dt{color:#506474}dd{font-size:20px;font-weight:600;margin:6px 0}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+</style>
+<script>__PLOTLY__</script>
+<main>
+<small>PORTFOLIO RESEARCH &nbsp; / &nbsp; SYNTHETIC VINTAGES</small>
+<h1>Risk & fairness audit</h1>
+<p>52,800 applications · 48 months · Shaded months mark recessions. Select a point on the timeline to inspect that vintage.</p>
+<div class="grid">
+<section><h2>Performance through the cycle</h2>
+<select id="metric" aria-label="Timeline metric">
+<option value="coverage">Coverage</option><option value="worst_group">Worst-group coverage</option>
+<option value="gap">Approval gap</option><option value="ece">ECE</option><option value="raroc">Realized RAROC</option>
+<option value="shortfall">Capital shortfall</option></select>
+<div id="timeline"></div></section>
+<section><h2>Realized Pareto frontier</h2>
+<label>Coverage target <select id="target"><option>85%</option><option selected>90%</option><option>95%</option></select></label>
+<div id="front"></div>
+<p id="caption"></p></section></div>
+<section><h2>Loan review · Adaptive + fair</h2>
+<p>90% coverage target · 4 pp approval gap limit · Outcomes observed after the decision</p>
+<label>Month <input id="month" type="number" value="12" min="1" max="48"></label>
+<label>Loan <input id="loan" type="number" value="1" min="1" max="1100"></label>
+<button id="next">Next review case</button>
+<dl id="detail"></dl><p id="reason"></p>
+</section></main>
+<script>
+const monthly=__MONTHLY__, policies=__POLICIES__, loans=__LOANS__;
+const el=id=>document.getElementById(id);
+const pct=x=>(100*x).toFixed(2)+'%';
+const colors=['#566478','#bb5024','#7c52a3','#267bc1','#bb316a','#007867'];
+const layout={height:370,margin:{l:62,r:18,t:18,b:60},font:{family:'system-ui',color:'#294457'}};
+const config={responsive:true,displaylogo:false};
+function timeline(){
+ const key=el('metric').value;
+ const traces=[...new Set(monthly.map(r=>r.method))].map((name,i)=>{
+   const rows=monthly.filter(r=>r.method===name);
+   return {name,x:rows.map(r=>r.month),y:rows.map(r=>r[key]),mode:'lines+markers',
+     marker:{size:4},line:{color:colors[i],width:i===5?3:1.6}};
+ });
+ Plotly.react('timeline',traces,{...layout,hovermode:'x unified',legend:{orientation:'h',y:-.18},
+ xaxis:{title:{text:'Month'},range:[.5,48.5]},yaxis:{tickformat:key==='shortfall'?',.0f':'.0%'},
+ shapes:[[11.5,17.5],[32.5,40.5]].map(([x0,x1])=>({type:'rect',xref:'x',yref:'paper',x0,x1,y0:0,y1:1,fillcolor:'#f9e7de',line:{width:0},layer:'below'}))},config);
+}
+function frontier(){
+ const rows=policies.filter(r=>pct(r.target).replace('.00','')===el('target').value);
+ const traces=[true,false].map(active=>{
+   const s=rows.filter(r=>r.efficient===active);
+   return {name:active?'Efficient':'Dominated',x:s.map(r=>r.gap),y:s.map(r=>r.raroc),
+     text:s.map(r=>'Gap cap '+pct(r.epsilon)),mode:active?'lines+markers':'markers',
+     marker:{size:10,color:active?'#007867':'#bb5024'},hovertemplate:'%{text}<br>%{x:.2%} gap<br>%{y:.2%} RAROC<extra></extra>'};
+ });
+ Plotly.react('front',traces,{...layout,legend:{orientation:'h',y:-.23},
+ xaxis:{tickformat:'.0%',title:{text:'Mean approval gap'}},yaxis:{tickformat:'.1%',title:{text:'RAROC'}}},config);
+ el('caption').textContent='Mean empirical coverage '+pct(rows[0].coverage)+' across six fairness limits. Lower gaps and higher returns are preferred.';
+}
+function inspect(next=false){
+ if(!['month','loan'].every(k=>el(k).value && el(k).checkValidity())){
+  el('detail').replaceChildren();el('reason').textContent='Choose month 1–48 and loan 1–1100.';return;
+ }
+ const m=+el('month').value;
+ const offset=(m-1)*1100;
+ const hasCases=loans.slice(offset,offset+1100).some(row=>row[7]==='Review');
+ el('next').disabled=!hasCases;
+ el('next').textContent=hasCases?'Next review case':'No reviews this month';
+ let i=+el('loan').value-1;
+ if(next){
+  for(let step=1;step<=1100;step++){
+   const j=(i+step)%1100;
+   if(loans[offset+j][7]==='Review'){i=j;el('loan').value=j+1;break}
+  }
+ }
+ const [group,pd,ead,lgd,capital,margin,labels,decision,outcome]=loans[offset+i];
+ const values={'Decision':decision,'Group':group,'PD':pct(pd),'EAD':ead.toFixed(0),'LGD':pct(lgd),
+ 'Expected loss':(ead*pd*lgd).toFixed(2),'Capital':capital.toFixed(2),'Margin':pct(margin),
+ 'Prediction set':labels,'Observed':outcome?'Default':'Repaid'};
+ el('detail').innerHTML=Object.entries(values).map(([k,v])=>'<div><dt>'+k+'</dt><dd>'+v+'</dd></div>').join('');
+ el('reason').textContent=decision==='Review'?(labels==='empty'?'Empty prediction set. Refer to an underwriter.':'Both labels possible and PD ≥ 15%. Refer to an underwriter.'):
+ decision==='Approve'?'Selected in the constrained portfolio.':labels==='1'?'Default-only set.':'Eligible but outside the selected portfolio.';
+}
+timeline();frontier();inspect();
+el('timeline').on('plotly_click',event=>{el('month').value=event.points[0].x;inspect()});
+el('metric').onchange=timeline;el('target').onchange=frontier;
+el('month').oninput=el('loan').oninput=()=>inspect();
+el('next').onclick=()=>inspect(true);
+</script></html>
