@@ -17,7 +17,8 @@ from src.conformal import (
     scores,
     weighted_mondrian,
 )
-from src.optimization import rwa, disparity, select
+from src.optimization import rwa, disparity, select, odds_gaps
+from src.conformal.delayed import replay
 
 CAPITAL = 114000
 LIMIT = 1280000
@@ -32,14 +33,14 @@ def ece(p, y):
     return np.abs(np.bincount(bins, weights=y - p)).sum() / len(y)
 
 
-def fit(train, validation):
-    x, y = train[FEATURES], train.default
+def fit(train, validation, features=FEATURES, epochs=150):
+    x, y = train[features], train.default
     tree = HistGradientBoostingClassifier(
         max_iter=100, max_leaf_nodes=15, random_state=1
     ).fit(x, y)
 
     def raw(frame):
-        return tree.predict_proba(frame[FEATURES])[:, 1]
+        return tree.predict_proba(frame[features])[:, 1]
 
     def logits(frame):
         return logit(raw(frame).clip(1e-6, 1 - 1e-6))[:, None]
@@ -52,13 +53,13 @@ def fit(train, validation):
     models = [
         make_pipeline(
             StandardScaler(),
-            MLPClassifier((32, 16, 8), tol=0.001, random_state=i, max_iter=150),
+            MLPClassifier((32, 16, 8), tol=0.001, random_state=i, max_iter=epochs),
         ).fit(x, y)
         for i in range(5)
     ]
 
     def ensemble(frame):
-        return np.mean([m.predict_proba(frame[FEATURES])[:, 1] for m in models], axis=0)
+        return np.mean([m.predict_proba(frame[features])[:, 1] for m in models], axis=0)
 
     return raw, calibrated, ensemble
 
@@ -67,7 +68,7 @@ def nominal(p):
     return np.column_stack([p < 0.9, p > 0.1])
 
 
-def metrics(frame, p, sets, x):
+def metrics(frame, p, sets, x, capital_limit=CAPITAL):
     y, g, ead, lgd, margin = [
         frame[k].to_numpy() for k in ["default", "group", "ead", "lgd", "margin"]
     ]
@@ -81,7 +82,7 @@ def metrics(frame, p, sets, x):
         gap=disparity(x, g),
         approved=x.sum(),
         capital=capital,
-        shortfall=max(0, capital - CAPITAL),
+        shortfall=max(0, capital - capital_limit),
         realized_loss=loss,
         raroc=((ead * margin) @ x - loss) / capital if capital else np.nan,
         expected_loss=(ead * lgd * p) @ x,
@@ -91,8 +92,8 @@ def metrics(frame, p, sets, x):
     )
 
 
-def run():
-    stream = simulate()
+def run_seed(seed, sweep=False):
+    stream = simulate(seed=seed)
     train, validation, cal = [
         pd.concat([next(stream) for _ in range(k)]) for k in [7, 2, 3]
     ]
@@ -100,18 +101,24 @@ def run():
     cp = platt(cal)
     cy = cal.default.to_numpy()
     calibration = scores(cp, cy)
-    controllers = [ACI(target=a, alpha=a) for a in [0.05, 0.1, 0.15]]
+    controllers = [
+        ACI(target=a, alpha=a) for a in ([0.05, 0.1, 0.15] if sweep else [0.1])
+    ]
     crc = OnlineCRC(
         crc_threshold(cp, cy, (cal.ead * cal.lgd).to_numpy() / MAX_LOSS, 0.035)
     )
+    initial_q = crc.q
+    history = []
     records, front, loans = [], [], []
     for frame in stream:
         m = int(frame.month.iloc[0])
-        print("Month", m, flush=True)
+        if sweep:
+            print("Month", m, flush=True)
         y, g, ead, lgd, margin = [
             frame[k].to_numpy() for k in ["default", "group", "ead", "lgd", "margin"]
         ]
         p = platt(frame)
+        history.append((p, y, ead * lgd / MAX_LOSS))
         weighted = weighted_mondrian(
             calibration,
             cal.group.to_numpy(),
@@ -128,6 +135,7 @@ def run():
             "Weighted Mondrian": (p, weighted),
         }
         common = dict(
+            seed=seed,
             month=m,
             default_rate=y.mean(),
             gdp=frame.gdp.iloc[0],
@@ -148,75 +156,120 @@ def run():
             adaptive = split(calibration, p, aci.alpha)
             combined = adaptive.copy()
             combined[:, 1] |= 1 - p <= crc.q
-            for eps in EPSILONS:
-                book = select(
-                    p,
-                    lgd,
-                    ead,
-                    margin,
-                    combined,
-                    g,
-                    CAPITAL,
-                    LIMIT,
-                    eps,
-                    VOLUME,
-                    crc.budget * MAX_LOSS * len(y),
-                )
-                result = dict(
-                    **common,
-                    target=round(1 - aci.target, 2),
-                    epsilon=eps,
-                    forecast=book.raroc,
-                    bound=book.bound,
-                    **metrics(frame, p, combined, book.approved),
-                )
-                front.append(result)
-                if eps == 0.04 and aci.target == 0.1:
-                    review = ~combined.any(axis=1) | (
-                        combined.all(axis=1) & (p >= 0.15)
+            for fairness in (
+                ["demographic_parity", "equalized_odds"]
+                if sweep
+                else ["demographic_parity"]
+            ):
+                for eps in EPSILONS if sweep else [0.04]:
+                    book = select(
+                        p,
+                        lgd,
+                        ead,
+                        margin,
+                        combined,
+                        g,
+                        CAPITAL,
+                        LIMIT,
+                        eps,
+                        VOLUME,
+                        crc.budget * MAX_LOSS * len(y),
+                        fairness=fairness,
+                        absolute_gap=100 if fairness == "equalized_odds" else 0.0,
                     )
-                    loans.append(
-                        pd.DataFrame(
-                            dict(
-                                month=m,
-                                loan=np.arange(len(y)) + 1,
-                                group=g,
-                                pd=p,
-                                ead=ead,
-                                lgd=lgd,
-                                capital=0.08 * rwa(p, lgd, ead),
-                                margin=margin,
-                                labels=np.array(["empty", "0", "1", "0 or 1"])[
-                                    combined[:, 0] + 2 * combined[:, 1]
-                                ],
-                                decision=np.select(
-                                    [review, book.approved],
-                                    ["Review", "Approve"],
-                                    default="Decline",
-                                ),
-                                outcome=y,
+                    tpr, fpr = odds_gaps(book.approved, g, p)
+                    result = dict(
+                        fairness=fairness,
+                        tpr_gap=tpr,
+                        fpr_gap=fpr,
+                        **common,
+                        target=round(1 - aci.target, 2),
+                        epsilon=eps,
+                        forecast=book.raroc,
+                        bound=book.bound,
+                        **metrics(frame, p, combined, book.approved),
+                    )
+                    front.append(result)
+                    if (
+                        fairness == "demographic_parity"
+                        and eps == 0.04
+                        and aci.target == 0.1
+                    ):
+                        review = ~combined.any(axis=1) | (
+                            combined.all(axis=1) & (p >= 0.15)
+                        )
+                        loans.append(
+                            pd.DataFrame(
+                                dict(
+                                    month=m,
+                                    loan=np.arange(len(y)) + 1,
+                                    group=g,
+                                    pd=p,
+                                    ead=ead,
+                                    lgd=lgd,
+                                    capital=0.08 * rwa(p, lgd, ead),
+                                    margin=margin,
+                                    labels=np.array(["empty", "0", "1", "0 or 1"])[
+                                        combined[:, 0] + 2 * combined[:, 1]
+                                    ],
+                                    decision=np.select(
+                                        [review, book.approved],
+                                        ["Review", "Approve"],
+                                        default="Decline",
+                                    ),
+                                    outcome=y,
+                                )
                             )
                         )
-                    )
-                    records.append(
-                        dict(
-                            **result,
-                            method="Adaptive + fair",
-                            alpha=aci.alpha,
-                            q=crc.q,
-                            review=review.mean(),
+                        records.append(
+                            dict(
+                                **result,
+                                method="Adaptive + fair",
+                                alpha=aci.alpha,
+                                q=crc.q,
+                                review=review.mean(),
+                            )
                         )
-                    )
             aci.update(1 - adaptive[np.arange(len(y)), y].mean())
         records[-1]["crc_loss"] = crc.update(p, y, ead * lgd / MAX_LOSS)
-    for name, rows in [
-        ("monthly", records),
-        ("sweep", front),
-        ("loans", pd.concat(loans)),
-    ]:
-        pd.DataFrame(rows).to_csv(
-            OUT / f"{name}.csv", index=False, float_format="%.10g"
-        )
+
+    return (
+        pd.DataFrame(records),
+        pd.DataFrame(front),
+        pd.concat(loans),
+        pd.DataFrame(replay(history, calibration, initial_q, seed)),
+    )
+
+
+def save(name, frame):
+    frame.to_csv(OUT / f"{name}.csv", index=False, float_format="%.10g")
+
+
+def run():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--sweep",
+        action="store_true",
+        help="Audit seed 42 across both fairness constraints",
+    )
+    args = parser.parse_args()
+    if args.sweep:
+        monthly, sweep, loans, _ = run_seed(42, True)
+        save("monthly", monthly)
+        save("sweep", sweep)
+        save("loans", loans)
+        return
+    results = []
+    delays = []
+    for seed in range(42, 62):
+        print("Seed", seed, flush=True)
+        rows, _, _, feedback = run_seed(seed)
+        results.append(rows)
+        delays.append(feedback)
+    save("replications", pd.concat(results))
+    save("feedback", pd.concat(delays))
 
 
 if __name__ == "__main__":

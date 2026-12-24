@@ -9,12 +9,16 @@ def test_all_policies_and_months():
     monthly = pd.read_csv(OUT / "monthly.csv")
     assert monthly.groupby("method").month.nunique().tolist() == [48] * 6
     sweep = pd.read_csv(OUT / "sweep.csv")
-    assert len(sweep) == 48 * 18
-    assert (sweep.gap <= sweep.epsilon + 1e-9).all()
+    assert len(sweep) == 48 * 36
+    dp = sweep[sweep.fairness == "demographic_parity"]
+    eo = sweep[sweep.fairness == "equalized_odds"]
+    assert len(dp) == len(eo) == 864
+    assert (dp.gap <= dp.epsilon + 1e-8).all()
+    assert (eo[["tpr_gap", "fpr_gap"]].max(axis=1) <= eo.epsilon + 1e-8).all()
     assert (sweep.capital <= CAPITAL + 1e-4).all()
     assert (sweep.bound <= LIMIT + 1e-4).all()
     assert (sweep.approved == VOLUME).all()
-    for _, rows in aggregate(sweep).groupby("target"):
+    for _, rows in aggregate(sweep).groupby(["fairness", "target"]):
         assert rows[rows.efficient].raroc.is_monotonic_increasing
 
 

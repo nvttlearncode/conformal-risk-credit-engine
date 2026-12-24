@@ -16,5 +16,11 @@ jobs:
       - run: python -m pytest -q
       - run: python -m src.experiment
       - run: python -m src.report
-      - run: python -m pytest -q tests/test_audit.py
+      - name: Check dashboard JavaScript syntax
+        run: |
+          node -e 'const html = require("fs").readFileSync("reports/index.html", "utf8");
+          const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)];
+          if (!scripts.length) throw Error("Missing scripts");
+          for (const script of scripts) new Function(script[1]);'
+      - run: python -m pytest -q tests/test_audit.py tests/test_v2.py
       - run: docker build -t credit .

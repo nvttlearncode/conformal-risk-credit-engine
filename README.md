@@ -1,74 +1,58 @@
-# Conformal Risk Credit Engine
+# Conformal Risk Credit Engine · v2
 
-Stress-test underwriting policies across two simulated recessions. Compare calibrated and uncalibrated default models, construct group-specific prediction sets and allocate a binary loan book under capital, parity and loss constraints.
+[![CI](https://github.com/nvttlearncode/conformal-risk-credit-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/nvttlearncode/conformal-risk-credit-engine/actions/workflows/ci.yml)
 
-[Research paper](PAPER.md) · [Monthly results](reports/monthly.csv) · [Policy grid](reports/frontier.csv) · [Offline audit](reports/index.html)
+Stress-test six underwriting systems through two recessions, replay delayed defaults and allocate portfolios under IRB capital, conformal loss and fairness constraints.
 
-![Through-cycle risk audit](reports/figures/cycle.png)
+[Research paper](PAPER.md) · [20-seed results](reports/replications.csv) · [Recovery](reports/recovery.csv) · [UCI validation](reports/uci.csv) · [Policy frontier](reports/frontier.csv)
 
-## Run the audit
+![Coverage and calibration across 20 seeds](reports/figures/cycle.png)
 
-Download the repository and open **reports/index.html** in a browser. Plotly and all 52,800 synthetic records are embedded. Click a month to inspect the adaptive book. Change the loan number or jump to a manual review. The coverage selector changes the Pareto panel. Loan decisions always correspond to the 90% target and four-point demographic parity cap.
+## Explore the dashboard
 
-Alternatively, serve the checked-in report locally.
+Download the repository and open **reports/index.html**. Plotly loads from its CDN, so Internet access is required. The charts embed aggregated results. For individual decisions, select **reports/loans.csv** in the local file picker. Serving the reports directory loads that file automatically.
 
 ```sh
 docker build -t credit .
 docker run --rm -p 127.0.0.1:8080:8080 credit
 ```
 
-Open http://127.0.0.1:8080 in your browser.
+Visit http://127.0.0.1:8080. Select a metric or a point on the timeline, compare the two fairness policies and inspect UCI coverage. Loan review shows the 90% target, four-point demographic parity cap and seed 42. All loan-level records are synthetic.
 
-## Reproduce the study
+## Reproduce v2
 
-Use Python 3.10 on Linux. The experiment runs on CPU with seed 42. No external datasets are required for the 48-month study.
+Use Python 3.10 on Linux. Run the commands from the repository root. The simulation uses CPU only. The replication and sweep commands write separate outputs.
 
 ```sh
 python3.10 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 python -m src.experiment
+python -m src.experiment --sweep
+python -m src.real
 python -m src.report
 python -m pytest -q
 ```
 
-The experiment writes **monthly.csv** (six systems per month), **sweep.csv** (18 adaptive policies per month) and **loans.csv** (month and loan form the key) under reports. The report builder computes the nondominated policies, redraws both figures, embeds the dashboard and fills the tables in **paper.template.md**. Review the paper's interpretation if you change inputs or parameters. Keep the checked-in CSVs for offline audit tests. CI runs tests, regenerates the benchmark, checks constraints again and builds Docker.
+- **src.experiment** generates the 20 independent paths (seeds 42–61), six methods and replay for one-, three- and six-month delays. Outputs are **replications.csv** and **feedback.csv**.
+- **src.experiment --sweep** solves 1,728 monthly portfolios on the seed-42 reference path, writing **monthly.csv**, **loans.csv** and **sweep.csv**. The binary optimizer accepts `fairness="demographic_parity"` or `fairness="equalized_odds"`. EO uses probability-weighted approval rates in the predicted repayment and default strata.
+- **src.real** downloads the two UCI archives and writes batch-level **uci.csv**. It caches original archives as **.cache/uci/german.zip** and **.cache/uci/taiwan.zip**. For offline fitting, supply those two files in advance. For offline reporting, skip this command and use the committed UCI results.
+- **src.report** computes Student intervals across seeds, restricted recovery waits and nondominated points. It renders the plots, dashboard and tables in **PAPER.md** from **paper.template.md**. Review the narrative when parameters change.
+- **pytest** verifies the rank bound, feedback timing, soft EO, independent seed replay, all capital and fairness constraints, and loan-level reconciliation. Run `python -m pytest -q -m network` separately for live UCI downloads. CI reruns the 20-seed study, renders reports with the committed UCI and frontier inputs, audits the results and builds Docker.
 
-To rerun in a container and keep generated reports on the host, run from the project root.
+## Findings and scope
 
-```sh
-docker run --rm -v "$PWD/reports:/engine/reports" credit sh -c 'python -m src.experiment && python -m src.report && python -m pytest -q'
-```
+At one-month delay the adaptive system averages 91.74% coverage with a 95% interval half-width of 0.10 percentage points. Worst-group coverage averages 89.59%. With six-month delay, simulated 30/60-day delinquency signals improve the mean time to confirmed recovery by 2.70 and 4.65 months in the two shocks. These estimates use known signal characteristics and recession-length censoring.
+
+![Delayed label recovery](reports/figures/delay.png)
+
+The auxiliary Pareto study compares demographic parity with soft equalized odds under a common capital budget. Soft EO depends on PD calibration. Actual outcome-conditional rates can differ under drift. The paper specifies the conditional loss reserve, performing other-retail IRB approximation, simulated pricing and validation limits.
+
+![Policy frontiers](reports/figures/frontier.png)
 
 ## Public data
 
-```sh
-python src/data/__init__.py
-python -m pytest -q -m network
-```
+- Hofmann, H. [Statlog (German Credit Data)](https://doi.org/10.24432/C5NC77), UCI, CC BY 4.0. German class 2 maps to bad credit.
+- Yeh, I.-C. [Default of Credit Card Clients](https://doi.org/10.24432/C55S3H), UCI, CC BY 4.0. Taiwan excludes the customer ID and retains next-month defaults.
 
-```python
-from src.data import public
-
-german = public("german")
-taiwan = public("taiwan")
-```
-
-The loaders fetch the original UCI ZIP archives in memory. German class 2 maps to bad credit (1), a proxy label. Taiwan retains next-month default (1) and drops the customer identifier. Both frames expose a **default** column. These sources lack the longitudinal macro path used here. Live download tests are opt-in.
-
-- Hofmann, H. [Statlog (German Credit Data)](https://doi.org/10.24432/C5NC77), UCI, CC BY 4.0.
-- Yeh, I.-C. [Default of Credit Card Clients](https://doi.org/10.24432/C55S3H), UCI, CC BY 4.0.
-
-## Research modules
-
-- **src/data** generates 12 warm-up and 48 test cohorts with hidden macro factors.
-- **src/conformal** implements split, Mondrian, weighted quantiles with a test atom, density ratios, ACI, corrected batch CRC and online missed-loss feedback.
-- **src/optimization** implements other-retail IRB risk weights and fractional binary optimization via SciPy HiGHS. Infeasible books return zero approvals and undefined RAROC.
-- **src/experiment.py** fits the predictors, freezes scores and processes cohorts in time order. Outcome feedback arrives after each allocation.
-- **tests** covers finite ranks, shifts, feedback, enumeration against MILP and independent reconciliation of all booked loans.
-
-![Frontier](reports/figures/frontier.png)
-
-## Interpretation
-
-The adaptive system averages 91.42% coverage and a 3.82 percentage-point approval gap. At the second shock coverage falls to 68.45%. Monthly capital is a stylized performing other-retail minimum. The conformal scenario reserve assumes a budget for losses outside the prediction sets. Read the paper's conditions before interpreting the bound. The simulator assumes immediate complete outcomes, independent vintages and synthetic groups. Production use requires independent validation and local regulatory assessment.
+The experiment oversamples lower amounts in held-out populations. The sensitive field defines audit groups and is excluded from PD features. The two public cross sections lack realized bank profits and longitudinal delinquency follow-up for this experiment.
